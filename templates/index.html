@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Traceability Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>Traceability Dashboard</h1>
+
+    <div id="auth">
+      <form id="login-form">
+        <label for="username">用户名</label>
+        <input type="text" id="username" placeholder="用户名" required />
+        <label for="password">密码</label>
+        <input type="password" id="password" placeholder="密码" required />
+        <button type="submit">登录</button>
+      </form>
+      <div id="user-info" style="display:none"></div>
+    </div>
+
+    <div id="dataset-tabs" class="tabs">
+      <button data-dataset="suppliers" class="tab active">供应商</button>
+      <button data-dataset="parts" class="tab">零件</button>
+      <button data-dataset="supplierParts" class="tab">供应商-零件关联</button>
+      <button data-dataset="partBatches" class="tab">零件批次</button>
+      <button data-dataset="aircraftComponents" class="tab">飞机组件</button>
+    </div>
+
+    <div class="toolbar">
+      <label for="search" class="sr-only">搜索</label>
+      <input id="search" type="text" placeholder="搜索...（按当前表字段包含匹配）" />
+      <div class="pager">
+        <button id="prev-page">上一页</button>
+        <span id="page-info">第 1 页</span>
+        <button id="next-page">下一页</button>
+      </div>
+    </div>
+
+    <div id="error" class="error" style="display:none"></div>
+    <div id="loading" class="loading" style="display:none">加载中...</div>
+
+    <div id="admin-panel" style="display:none">
+      <h2 id="form-title">创建</h2>
+      <form id="create-form"></form>
+    </div>
+
+    <div class="table-wrap">
+      <table id="data-table">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="empty" class="empty" style="display:none">暂无数据</div>
+  </div>
+
+  <script>
+    let token = null;
+    let role = 'guest';
+    let current = 'suppliers';
+    let allRows = [];
+    let page = 1;
+    const pageSize = 10;
+
+    const endpoints = {
+      suppliers: { list: '/suppliers', create: '/suppliers', del: (id) => `/suppliers/${id}` },
+      parts: { list: '/parts', create: '/parts', del: (id) => `/parts/${id}` },
+      supplierParts: { list: '/supplier-parts', create: '/supplier-parts', del: (id) => `/supplier-parts/${id}` },
+      partBatches: { list: '/part-batches', create: '/part-batches', del: (id) => `/part-batches/${id}` },
+      aircraftComponents: { list: '/aircraft-components', create: '/aircraft-components', del: (id) => `/aircraft-components/${id}` },
+    };
+
+    const tableSchemas = {
+      suppliers: {
+        headers: ['ID','Code','Name','Contact','Phone','Actions'],
+        row: (s) => [s.id, s.code, s.name, s.contact || '', s.phone || '', actionButtons(s.id)],
+        idField: 'id',
+      },
+      parts: {
+        headers: ['ID','Part No','Name','Description','Actions'],
+        row: (p) => [p.id, p.part_no, p.name, p.description || '', actionButtons(p.id)],
+        idField: 'id',
+      },
+      supplierParts: {
+        headers: ['ID','Supplier ID','Part ID','Supplier Part Code','Actions'],
+        row: (sp) => [sp.id, sp.supplier_id, sp.part_id, sp.supplier_part_code || '', actionButtons(sp.id)],
+        idField: 'id',
+      },
+      partBatches: {
+        headers: ['ID','Batch No','Part ID','Quantity','Mfg Date','Expiry Date','Actions'],
+        row: (b) => [b.id, b.batch_no, b.part_id, b.quantity, b.mfg_date ? new Date(b.mfg_date).toLocaleString() : '', b.expiry_date ? new Date(b.expiry_date).toLocaleString() : '', actionButtons(b.id)],
+        idField: 'id',
+      },
+      aircraftComponents: {
+        headers: ['ID','Component Code','Name','Serial No','Part ID','Actions'],
+        row: (c) => [c.id, c.component_code, c.name, c.serial_no || '', c.part_id ?? '', actionButtons(c.id)],
+        idField: 'id',
+      },
+    };
+
+    function setLoading(on) {
+      document.getElementById('loading').style.display = on ? 'block' : 'none';
+    }
+    function showError(msg) {
+      const el = document.getElementById('error');
+      el.textContent = msg || '';
+      el.style.display = msg ? 'block' : 'none';
+    }
+    function toggleEmpty(show) {
+      document.getElementById('empty').style.display = show ? 'block' : 'none';
+    }
+
+    function actionButtons(id) {
+      return role === 'admin' ? `<button class="delete-btn" data-id="${id}">删除</button>` : '';
+    }
+
+    function renderTableHeader(headers) {
+      const thead = document.querySelector('#data-table thead');
+      thead.innerHTML = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`;
+    }
+
+    function renderPage() {
+      const tbody = document.querySelector('#data-table tbody');
+      const search = document.getElementById('search').value.trim().toLowerCase();
+      const filtered = !search ? allRows : allRows.filter(r => JSON.stringify(r).toLowerCase().includes(search));
+      const total = filtered.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(page, maxPage);
+      document.getElementById('page-info').textContent = `第 ${page} 页 / 共 ${maxPage} 页（${total} 条）`;
+      tbody.innerHTML = '';
+      toggleEmpty(total === 0);
+      const start = (page - 1) * pageSize;
+      const slice = filtered.slice(start, start + pageSize);
+      for (const row of slice) {
+        const tr = document.createElement('tr');
+        const cells = tableSchemas[current].row(row);
+        tr.innerHTML = cells.map(c => `<td title="${String(c).replace(/"/g,'&quot;')}">${c}</td>`).join('');
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function fetchList() {
+      setLoading(true);
+      showError('');
+      toggleEmpty(false);
+      try {
+        const res = await fetch(endpoints[current].list);
+        if (!res.ok) {
+          showError(`加载失败: ${res.status}`);
+          allRows = [];
+          renderPage();
+          return;
+        }
+        allRows = await res.json();
+        page = 1;
+        renderPage();
+      } catch (e) {
+        showError(e.message || '加载失败');
+        allRows = [];
+        renderPage();
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    function renderForm() {
+      const panel = document.getElementById('admin-panel');
+      panel.style.display = role === 'admin' ? 'block' : 'none';
+      const form = document.getElementById('create-form');
+      if (current === 'suppliers') {
+        form.innerHTML = `
+          <input name=\"code\" placeholder=\"供应商代码\" required />
+          <input name=\"name\" placeholder=\"供应商名称\" required />
+          <input name=\"contact\" placeholder=\"联系人\" />
+          <input name=\"phone\" placeholder=\"电话\" />
+          <button type=\"submit\">创建</button>`;
+      } else if (current === 'parts') {
+        form.innerHTML = `
+          <input name=\"part_no\" placeholder=\"零件号\" required />
+          <input name=\"name\" placeholder=\"零件名称\" required />
+          <input name=\"description\" placeholder=\"描述\" />
+          <button type=\"submit\">创建</button>`;
+      } else if (current === 'supplierParts') {
+        form.innerHTML = `
+          <input name=\"supplier_id\" type=\"number\" placeholder=\"供应商ID\" required />
+          <input name=\"part_id\" type=\"number\" placeholder=\"零件ID\" required />
+          <input name=\"supplier_part_code\" placeholder=\"供应商零件编码\" />
+          <button type=\"submit\">创建</button>`;
+      } else if (current === 'partBatches') {
+        form.innerHTML = `
+          <input name=\"batch_no\" placeholder=\"批次号\" required />
+          <input name=\"part_id\" type=\"number\" placeholder=\"零件ID\" required />
+          <input name=\"quantity\" type=\"number\" placeholder=\"数量\" value=\"0\" required />
+          <label>生产日期<input name=\"mfg_date\" type=\"datetime-local\" /></label>
+          <label>失效日期<input name=\"expiry_date\" type=\"datetime-local\" /></label>
+          <button type=\"submit\">创建</button>`;
+      } else if (current === 'aircraftComponents') {
+        form.innerHTML = `
+          <input name=\"component_code\" placeholder=\"组件代码\" required />
+          <input name=\"name\" placeholder=\"组件名称\" required />
+          <input name=\"serial_no\" placeholder=\"序列号\" />
+          <input name=\"part_id\" type=\"number\" placeholder=\"零件ID（可选）\" />
+          <button type=\"submit\">创建</button>`;
+      }
+    }
+
+    async function switchDataset(ds) {
+      current = ds;
+      document.querySelectorAll('#dataset-tabs .tab').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-dataset') === ds));
+      renderTableHeader(tableSchemas[current].headers);
+      renderForm();
+      await fetchList();
+    }
+
+    document.getElementById('dataset-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab');
+      if (!btn) return;
+      const ds = btn.getAttribute('data-dataset');
+      switchDataset(ds);
+    });
+
+    document.getElementById('search').addEventListener('input', () => {
+      page = 1;
+      renderPage();
+    });
+    document.getElementById('prev-page').addEventListener('click', () => {
+      page = Math.max(1, page - 1);
+      renderPage();
+    });
+    document.getElementById('next-page').addEventListener('click', () => {
+      const total = allRows.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(maxPage, page + 1);
+      renderPage();
+    });
+
+    document.getElementById('create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const fd = new FormData(e.target);
+      let body;
+      if (current === 'suppliers') {
+        body = {
+          code: fd.get('code').trim(),
+          name: fd.get('name').trim(),
+          contact: (fd.get('contact')||'').trim() || null,
+          phone: (fd.get('phone')||'').trim() || null,
+        };
+      } else if (current === 'parts') {
+        body = {
+          part_no: fd.get('part_no').trim(),
+          name: fd.get('name').trim(),
+          description: (fd.get('description')||'').trim() || null,
+        };
+      } else if (current === 'supplierParts') {
+        body = {
+          supplier_id: parseInt(fd.get('supplier_id'), 10),
+          part_id: parseInt(fd.get('part_id'), 10),
+          supplier_part_code: (fd.get('supplier_part_code')||'').trim() || null,
+        };
+      } else if (current === 'partBatches') {
+        const mfg = fd.get('mfg_date');
+        const exp = fd.get('expiry_date');
+        body = {
+          batch_no: fd.get('batch_no').trim(),
+          part_id: parseInt(fd.get('part_id'), 10),
+          quantity: parseInt(fd.get('quantity'), 10),
+          mfg_date: mfg ? new Date(mfg).toISOString() : null,
+          expiry_date: exp ? new Date(exp).toISOString() : null,
+        };
+      } else if (current === 'aircraftComponents') {
+        const pid = fd.get('part_id');
+        body = {
+          component_code: fd.get('component_code').trim(),
+          name: fd.get('name').trim(),
+          serial_no: (fd.get('serial_no')||'').trim() || null,
+          part_id: pid ? parseInt(pid, 10) : null,
+        };
+      }
+      const res = await fetch(endpoints[current].create, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '操作失败');
+        } catch { alert('操作失败'); }
+      }
+      e.target.reset();
+      await fetchList();
+    });
+
+    document.querySelector('#data-table').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.delete-btn');
+      if (!btn) return;
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const id = btn.getAttribute('data-id');
+      const res = await fetch(endpoints[current].del(id), { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok && res.status !== 204) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '删除失败');
+        } catch { alert('删除失败'); }
+      }
+      await fetchList();
+    });
+
+    async function refreshUser() {
+      if (!token) {
+        role = 'guest';
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const res = await fetch('/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) {
+        role = 'guest';
+        token = null;
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const me = await res.json();
+      role = me.role;
+      const info = document.getElementById('user-info');
+      info.textContent = `已登录: ${me.username} (${me.role})`;
+      info.style.display = 'block';
+      document.getElementById('admin-panel').style.display = role === 'admin' ? 'block' : 'none';
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const body = new URLSearchParams();
+      body.append('username', username);
+      body.append('password', password);
+      body.append('grant_type', 'password');
+      const res = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      if (!res.ok) {
+        const data = await res.json();
+        alert(data.detail || '登录失败');
+        return;
+      }
+      const data = await res.json();
+      token = data.access_token;
+      await refreshUser();
+      await switchDataset(current);
+    });
+
+    // Initial render
+    refreshUser();
+    switchDataset('suppliers');
+  </script>
+</body>
+</html>
